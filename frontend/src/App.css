@@ -1,0 +1,134 @@
+/* Global Reset & Layout */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow-x: hidden;
+}
+
+/* Layout */
+.app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background-color: #f8f9fa;
+}
+
+main {
+  flex-grow: 1;
+  padding: 5px;
+}
+
+/* Typography */
+h1, h2, h3 {
+  color: #1d3557;
+}
+
+p {
+  color: #444;
+  margin-bottom: 0.5rem;
+}
+
+/* Buttons */
+button, .btn-custom {
+  background-color: rgba(0, 0, 255, 0.448);
+  color: white;
+  border: none;
+  padding: 10px 16px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color 0.3s ease;
+}
+
+.cancel {
+  background-color: rgba(210, 35, 35, 0.797);
+}
+
+button:hover, .btn-custom:hover {
+  background-color: rgba(0, 0, 255, 0.6);
+}
+.cancel:hover {
+  background-color: rgb(210, 35, 35);
+}
+
+.disabled {
+  background-color: rgba(210, 35, 35, 0.494);
+}
+.disabled:hover {
+  background-color: rgba(210, 35, 35, 0.494);
+}
+
+.green {
+  background-color: #40ae25bc;
+}
+
+.green:hover {
+  background-color: #40ae25;
+}
+
+.green.disabled {
+  background-color: #40ae257a;
+}
+
+/* .green.disabled:hover {
+  background-color: #40ae25bc;
+} */
+
+
+/* Inputs */
+input, select, textarea {
+  border-radius: 6px;
+  padding: 8px 10px;
+  border: 1px solid #ced4da;
+  width: 100%;
+  margin-top: 6px;
+  margin-bottom: 15px;
+  font-size: 1rem;
+}
+
+/* Card consistency */
+.card {
+  border-radius: 10px;
+  box-shadow: 0 4px 8px rgba(0,0,0,0.05);
+  background-color: white;
+}
+
+/* Image */
+img {
+  display: block;
+  max-width: 100%;
+}
+
+/* Footer */
+footer {
+  background-color: #f8f9fa;
+  text-align: center;
+  padding: 1rem 0;
+  font-size: 0.9rem;
+  color: #666;
+  margin-top: auto;
+  box-shadow: 0 -1px 5px rgba(0,0,0,0.05);
+}
+
+.checkbox {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  margin-bottom: 10px;
+  gap: 20px;
+}
+
+.checkbox .input input {
+  width: 20px;
+  margin-right: 5px;
+}
+
+.checkbox .input label {
+  font-size: medium;
+  color: #6d6969;
+}
