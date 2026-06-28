@@ -2,6 +2,9 @@ const Appointment = require("../models/Appointment");
 const User = require("../models/User");
 const Availability = require("../models/Availability");
 const Prescription = require("../models/Prescription");
+const catchAsync = require("../utils/catchAsync");
+const AppError = require("../utils/AppError");
+const paginate = require("../utils/paginate");
 
 //-----------------------------------------------------Helper Functions---------------------------------------------------------------------------------------------------
 
@@ -12,298 +15,225 @@ async function getTimeSlots(doctorId, date) {
     //if i cant find anything in availability, means doctor is available on his default timeSlots..
     const doctor = await User.findById(doctorId);
     if (!doctor) {
-      throw new Error("Doctor not found");
+      throw new AppError("Doctor not found", 404);
     }
     timeSlots = doctor.defaultTimeSlots;
   } else timeSlots = availability.timeSlots;
-  console.log(timeSlots);
   return timeSlots;
 }
 
-//Modification: helper fxn
 async function modifyAvailability(doctorId, date, timeSlots) {
-  const availability = await Availability.findOneAndUpdate(
+  await Availability.findOneAndUpdate(
     { doctor: doctorId, date },
     { timeSlots },
     { upsert: true, new: true }
   );
 }
 
-//Modification: helper fxn
 function isFutureDateTime(dateStr, timeStr) {
-  // Combine date and time into a single ISO string
-  const fullDateTimeStr = `${dateStr.slice(0, 10)}T${timeStr}:00.000Z`; // e.g., "2025-10-20T14:30:00.000Z"
-
+  const fullDateTimeStr = `${dateStr.slice(0, 10)}T${timeStr}:00.000Z`;
   const inputDateTime = new Date(fullDateTimeStr);
   const now = new Date();
-
   return inputDateTime > now;
 }
 
 //-----------------------------------------------------Book Appointment (patients)---------------------------------------------------------------------------------------------------
 
-exports.bookAppointment = async (req, res) => {
-  if (req.user.role !== "patient") {
-    return res.status(403).json({
-      error: "Forbidden",
-      message: "Only patient can book appointments",
-    });
-  }
-
+exports.bookAppointment = catchAsync(async (req, res, next) => {
   const { doctorId, date, time, reason } = req.body;
-  if (!doctorId || !date || !time) {
-    return res.status(400).json({
-      error: "Bad request",
-      message: "doctorId, date and time are required",
-    });
+
+  // Past appointment check
+  if (!isFutureDateTime(date, time)) {
+    return next(new AppError("You cannot book appointments in the past", 400));
   }
-  try {
-    //Modification: you cant book appointments in the past
-    if (!isFutureDateTime(date, time)) {
-      return res.status(400).json({
-        error: "Bad request",
-        message: "You cannot book appointments in the past",
-      });
-    }
 
-    //check if the doctor is available on that date and time
-    const timeSlots = await getTimeSlots(doctorId, date);
-    if (!timeSlots.includes(time)) {
-      return res
-        .status(409)
-        .json({ message: "Doctor is not available at the requested time" });
-    }
-    //Doctor is available
-
-    // Modification: Check if the patient is available on this time
-    const patientAppointments = (
-      await Appointment.find({ patient: req.user.id, date })
-    ).map((item) => item.time);
-    if (patientAppointments.includes(time)) {
-      return res
-        .status(409)
-        .json({ message: "Patient is not available at the requested time" });
-    }
-
-    const updatedTime = timeSlots.filter((item) => item !== time);
-    const appointment = new Appointment({
-      patient: req.user.id,
-      doctor: doctorId,
-      date,
-      time,
-      reason,
-    });
-    await appointment.save();
-    await modifyAvailability(doctorId, date, updatedTime);
-    await appointment.populate("doctor", "name email"); //Modification: To maintain symmetry of the returned appointment format across different calls
-    console.log(appointment);
-    res.status(201).json({ message: "Appointment booked", appointment });
-  } catch (err) {
-    res
-      .status(500)
-      .json({ error: "Error booking appointment", message: err.message });
+  // Check if the doctor is available on that date and time
+  const timeSlots = await getTimeSlots(doctorId, date);
+  if (!timeSlots.includes(time)) {
+    return next(new AppError("Doctor is not available at the requested time", 409));
   }
-};
+
+  // Check if the patient is available at this time
+  const patientAppointments = (
+    await Appointment.find({ patient: req.user.id, date })
+  ).map((item) => item.time);
+  if (patientAppointments.includes(time)) {
+    return next(new AppError("Patient is not available at the requested time", 409));
+  }
+
+  const updatedTime = timeSlots.filter((item) => item !== time);
+  const appointment = new Appointment({
+    patient: req.user.id,
+    doctor: doctorId,
+    date,
+    time,
+    reason,
+  });
+  await appointment.save();
+  await modifyAvailability(doctorId, date, updatedTime);
+  await appointment.populate("doctor", "name email");
+  res.status(201).json({ message: "Appointment booked", appointment });
+});
 
 //-----------------------------------------------------Get doctor's appointments (doctor+admin)---------------------------------------------------------------------------------------------------
 
-exports.getDoctorAppointments = async (req, res) => {
-  if (req.user.role !== "doctor" && req.user.role !== "admin") {
-    return res.status(403).json({
-      error: "Forbidden",
-      message: "Patients can't see doctors' appointments",
-    });
+exports.getDoctorAppointments = catchAsync(async (req, res, next) => {
+  let filter = {};
+
+  if (req.user.role === "admin") {
+    if (!req.query.doctorId) {
+      return next(new AppError("Doctor Id is required", 400));
+    }
+    filter.doctor = req.query.doctorId;
+  } else {
+    filter.doctor = req.user.id;
   }
 
-  try {
-    if (req.user.role === "admin") {
-      if (!req.query.doctorId) {
-        return res
-          .status(400)
-          .json({ error: "Bad request", message: "Doctor Id is required" });
-      }
-      const appointments = await Appointment.find({
-        doctor: req.query.doctorId,
-      })
-        .populate("patient", "name email")
-        .populate("prescription", "medicines");
-      res.json(appointments);
-    } else {
-      const appointments = await Appointment.find({
-        doctor: req.user.id,
-      })
-        .populate("patient", "name email")
-        .populate("prescription", "medicines");
-      res.json(appointments);
-      message;
-    }
-  } catch (err) {
-    res
-      .status(500)
-      .json({ error: "Error fetching appointments", message: err.message });
+  // Pagination and filtering
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.from || req.query.to) {
+    filter.date = {};
+    if (req.query.from) filter.date.$gte = new Date(req.query.from);
+    if (req.query.to) filter.date.$lte = new Date(req.query.to);
   }
-};
+
+  const result = await paginate(Appointment, filter, {
+    page: req.query.page,
+    limit: req.query.limit,
+    populate: [
+      { path: "patient", select: "name email" },
+      { path: "prescription", select: "medicines" },
+    ],
+  });
+
+  res.json(result);
+});
 
 //-----------------------------------------------------Get all appointments (admin)---------------------------------------------------------------------------------------------------
 
-exports.getAllAppointments = async (req, res) => {
-  console.log(" Current user in getAllAppointments:", req.user);
+exports.getAllAppointments = catchAsync(async (req, res, next) => {
+  const filter = {};
 
-  if (req.user.role !== "admin") {
-    return res.status(403).json({
-      error: "Forbidden",
-      message: "Only admins can view all appointments",
-    });
+  // Apply filters from query params
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.doctorId) filter.doctor = req.query.doctorId;
+  if (req.query.from || req.query.to) {
+    filter.date = {};
+    if (req.query.from) filter.date.$gte = new Date(req.query.from);
+    if (req.query.to) filter.date.$lte = new Date(req.query.to);
   }
 
-  try {
-    const appointments = await Appointment.find()
-      .populate("patient doctor", "name role email")
-      .populate("prescription", "medicines");
-    res.json(appointments);
-  } catch (err) {
-    res.status(500).json({
-      error: "Error fetching all appointments",
-      message: err.message,
-    });
+  const result = await paginate(Appointment, filter, {
+    page: req.query.page,
+    limit: req.query.limit,
+    populate: [
+      { path: "patient doctor", select: "name role email" },
+      { path: "prescription", select: "medicines" },
+    ],
+  });
+
+  res.json(result);
+});
+
+//-----------------------------------------------------Get your own appointments (doctor + patient)---------------------------------------------------------------------------------------------------
+
+exports.getOwnAppointments = catchAsync(async (req, res, next) => {
+  const filter = {};
+
+  if (req.user.role === "patient") {
+    filter.patient = req.user.id;
+  } else if (req.user.role === "doctor") {
+    filter.doctor = req.user.id;
   }
-};
 
-//-----------------------------------------------------get your own appointments (doctor + patient)---------------------------------------------------------------------------------------------------
-
-exports.getOwnAppointments = async (req, res) => {
-  try {
-    let appointments;
-
-    if (req.user.role === "patient") {
-      appointments = await Appointment.find({
-        patient: req.user.id,
-      })
-        .populate("doctor", "name email")
-        .populate("prescription", "issueDate medicines dosage duration");
-    } else if (req.user.role === "doctor") {
-      appointments = await Appointment.find({ doctor: req.user.id })
-        .populate("patient", "name email")
-        .populate("prescription", "issueDate medicines dosage duration");
-    }
-    else {
-      return res.status(403).json({
-        error: "Forbidden",
-        message: "Appointments can only be viewed by patients or doctors",
-      });
-    }
-    res.json(appointments);
-  } catch (err) {
-    res
-      .status(500)
-      .json({ error: "Error fetching appointments", message: err.message });
+  // Apply filters
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.from || req.query.to) {
+    filter.date = {};
+    if (req.query.from) filter.date.$gte = new Date(req.query.from);
+    if (req.query.to) filter.date.$lte = new Date(req.query.to);
   }
-};
+
+  let populateDoctor, populatePatient;
+  if (req.user.role === "patient") {
+    populateDoctor = { path: "doctor", select: "name email" };
+  } else {
+    populatePatient = { path: "patient", select: "name email" };
+  }
+
+  const result = await paginate(Appointment, filter, {
+    page: req.query.page,
+    limit: req.query.limit,
+    populate: [
+      populateDoctor || populatePatient,
+      { path: "prescription", select: "issueDate medicines dosage duration" },
+    ].filter(Boolean),
+  });
+
+  res.json(result);
+});
 
 //-----------------------------------------------------Add Prescription (doctor)---------------------------------------------------------------------------------------------------
 
-exports.addPrescription = async (req, res) => {
-  if (req.user.role !== "doctor") {
-    return res.status(403).json({
-      error: "Forbidden",
-      message: "Only doctors can add prescriptions",
-    });
+exports.addPrescription = catchAsync(async (req, res, next) => {
+  const { appointmentId, medicines = null } = req.body;
+
+  const appointment = await Appointment.findOne(
+    { _id: appointmentId, doctor: req.user.id }
+  );
+
+  if (!appointment) {
+    return next(new AppError("Appointment not found or unauthorized", 403));
   }
-  
-  const { appointmentId, medicines = null } = req.body; //Expect an array of {medicineName, dosage, duration} as medicines
-  
-  if (!appointmentId) {
-    return res
-    .status(400)
-    .json({ error: "Bad request", message: "Appointment Id is required" });
-  }
-  
-  try {
-    const appointment = await Appointment.findOne(
-      //A doctor can only add prescription to appointments taken by him
-      { _id: appointmentId, doctor: req.user.id }
-    );
-    
-    if (!appointment) {
-      return res
-      .status(403)
-      .json({ message: "Appointment not found or unauthorized" });
-    }
-    
-    let newPrescription;
-    
-    if (appointment.prescription) {
-      // Update existing prescription
-      newPrescription = await Prescription.findByIdAndUpdate(
-        appointment.prescription,
-        {
-          patient: appointment.patient,
-          doctor: appointment.doctor,
-          issueDate: new Date(),
-          medicines,
-        },
-        { new: true } // return updated doc
-      );
-    } else {
-      // Create new prescription
-      newPrescription = await Prescription.create({
+
+  let newPrescription;
+
+  if (appointment.prescription) {
+    // Update existing prescription
+    newPrescription = await Prescription.findByIdAndUpdate(
+      appointment.prescription,
+      {
         patient: appointment.patient,
         doctor: appointment.doctor,
         issueDate: new Date(),
         medicines,
-      });
-      
-      // Link it to the appointment
-      appointment.prescription = newPrescription._id;
-      await appointment.save();
-    }
-    
-    res.json(await appointment.populate("prescription", "issueDate medicines"));
-  } catch (err) {
-    res
-    .status(500)
-    .json({ error: "Error updating prescription", message: err.message });
+      },
+      { new: true }
+    );
+  } else {
+    // Create new prescription
+    newPrescription = await Prescription.create({
+      patient: appointment.patient,
+      doctor: appointment.doctor,
+      issueDate: new Date(),
+      medicines,
+    });
+
+    // Link it to the appointment
+    appointment.prescription = newPrescription._id;
+    await appointment.save();
   }
-};
+
+  res.json(await appointment.populate("prescription", "issueDate medicines"));
+});
 
 //-----------------------------------------------------Update appointment status (doctor, admin)---------------------------------------------------------------------------------------------------
 
-exports.updateAppointmentStatus = async (req, res)=>{
-  if (req.user.role !== 'doctor' && req.user.role !== 'admin') {
-    return res.status(403).json({
-      error: "Forbidden",
-      message: "Only doctors and admins can update appointment status",
-    })
-  }
-  try {
-    let {appointmentId, status} = req.body;
-    if (!appointmentId || !status) {
-      return res
-      .status(400)
-      .json({ error: "Bad request", message: "appointmentId and status required" });
-    }
-    status = status.toLowerCase();
-    // console.log(appointmentId)
-    if (['pending', 'confirmed', 'completed', 'cancelled'].filter((i)=>i===status).length === 0) {
-      return res
-      .status(400)
-      .json({ error: "Bad request", message: "invalid status" });
-    }
-    let appt = await Appointment
-    .findOneAndUpdate({ doctor: req.user.id, _id: appointmentId }, {status}, {new: true})
-    .populate('patient', 'name email')
-    .populate('prescription', 'issueDate medicines dosage duration')
-    ;
-    if (!appt) {
-      return res.status(403).json({error: "Forbidden", message: "cound not find requested appointment"});
-    }
-    console.log(status)
-    return res.json(appt);
+exports.updateAppointmentStatus = catchAsync(async (req, res, next) => {
+  let { appointmentId, status } = req.body;
+  status = status.toLowerCase();
+
+  let appt = await Appointment.findOneAndUpdate(
+    { doctor: req.user.id, _id: appointmentId },
+    { status },
+    { new: true }
+  )
+    .populate("patient", "name email")
+    .populate("prescription", "issueDate medicines dosage duration");
+
+  if (!appt) {
+    return next(new AppError("Could not find requested appointment", 403));
   }
 
-  catch (err) {
-    res
-    .status(500)
-    .json({ error: "Error updating status", message: err.message });
-  }
-}
+  return res.json(appt);
+});

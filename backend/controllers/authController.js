@@ -1,8 +1,14 @@
+const crypto = require('crypto');
 const User = require('../models/User');
+const RefreshToken = require('../models/RefreshToken');
+const BlacklistedToken = require('../models/BlacklistedToken');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const catchAsync = require('../utils/catchAsync');
+const AppError = require('../utils/AppError');
 
-//-----------------------------------------------------Helper fxn---------------------------------------------------------------------------------------------------
+//-----------------------------------------------------Helper fxns---------------------------------------------------------------------------------------------------
+
 function formatEmail(email) {
   const atIndex = email.indexOf('@');
   if (atIndex === -1) {
@@ -15,120 +21,193 @@ function formatEmail(email) {
   return localPart + domainPart;
 }
 
+const ACCESS_TOKEN_EXPIRY = process.env.ACCESS_TOKEN_EXPIRY || '15m';
+const REFRESH_TOKEN_EXPIRY = process.env.REFRESH_TOKEN_EXPIRY || '7d';
 
-//-----------------------------------------------------Register (admin, doctor, patient)---------------------------------------------------------------------------------------------------
+/**
+ * Generate an access token (short-lived) and a refresh token (long-lived).
+ * The refresh token is stored in the DB for rotation.
+ */
+async function generateTokenPair(user) {
+  const accessToken = jwt.sign(
+    { id: user._id, role: user.role },
+    process.env.JWT_SECRET,
+    { expiresIn: ACCESS_TOKEN_EXPIRY }
+  );
 
-exports.registerUser = async (req, res) => {
-  const { name, email : em, password, role, defaultTimeSlots, specializations} = req.body;
-  if (role != 'patient' && role != 'doctor') return res.status(400).json({ message: "Invalid role" });
-  try {
-    const email = formatEmail(em);
-    const existingUser = await User.findOne({ email });
-    if (existingUser) return res.status(400).json({ message: "User already exists" });
-    
-    const hashedPassword = await bcrypt.hash(password, 10);
-    
-    const newUser = new User({ name, email, password: hashedPassword, role , defaultTimeSlots, specializations});
-    await newUser.save();
-    
-    const token = jwt.sign({ id: newUser._id, role: newUser.role }, process.env.JWT_SECRET);
-    
-    res.status(201).json({
-      token,
-      user: {
-        id: newUser._id,
-        name: newUser.name,
-        email: newUser.email,
-        role: newUser.role
+  const refreshTokenValue = crypto.randomBytes(40).toString('hex');
+  const refreshExpiresAt = new Date(Date.now() + parseExpiry(REFRESH_TOKEN_EXPIRY));
+
+  await RefreshToken.create({
+    token: refreshTokenValue,
+    user: user._id,
+    expiresAt: refreshExpiresAt,
+  });
+
+  return {
+    accessToken,
+    accessTokenExpiresIn: ACCESS_TOKEN_EXPIRY,
+    refreshToken: refreshTokenValue,
+    refreshTokenExpiresIn: REFRESH_TOKEN_EXPIRY,
+  };
+}
+
+/** Parse human-readable expiry like '7d', '15m' into milliseconds. */
+function parseExpiry(expiry) {
+  const value = parseInt(expiry, 10);
+  const unit = expiry.replace(/\d/g, '');
+  switch (unit) {
+    case 'm': return value * 60 * 1000;
+    case 'h': return value * 60 * 60 * 1000;
+    case 'd': return value * 24 * 60 * 60 * 1000;
+    default: return value * 1000; // seconds
+  }
+}
+
+//-----------------------------------------------------Register (patient, doctor)---------------------------------------------------------------------------------------------------
+
+exports.registerUser = catchAsync(async (req, res, next) => {
+  const { name, email: em, password, role, defaultTimeSlots, specializations } = req.body;
+
+  const email = formatEmail(em);
+  const existingUser = await User.findOne({ email });
+  if (existingUser) return next(new AppError('User already exists', 400));
+
+  const hashedPassword = await bcrypt.hash(password, 10);
+
+  const newUser = new User({ name, email, password: hashedPassword, role, defaultTimeSlots, specializations });
+  await newUser.save();
+
+  const tokens = await generateTokenPair(newUser);
+
+  res.status(201).json({
+    ...tokens,
+    user: {
+      id: newUser._id,
+      name: newUser.name,
+      email: newUser.email,
+      role: newUser.role,
+    },
+  });
+});
+
+//-----------------------------------------------------Login (all roles)---------------------------------------------------------------------------------------------------
+
+exports.loginUser = catchAsync(async (req, res, next) => {
+  const { email: em, password } = req.body;
+
+  const email = formatEmail(em);
+  const user = await User.findOne({ email });
+  if (!user) return next(new AppError('Invalid email or password', 400));
+
+  const isMatch = await bcrypt.compare(password, user.password);
+  if (!isMatch) return next(new AppError('Invalid email or password', 400));
+
+  const tokens = await generateTokenPair(user);
+
+  res.json({
+    ...tokens,
+    user: {
+      id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+    },
+  });
+});
+
+//-----------------------------------------------------Refresh Token---------------------------------------------------------------------------------------------------
+
+exports.refreshToken = catchAsync(async (req, res, next) => {
+  const { refreshToken } = req.body;
+  if (!refreshToken) return next(new AppError('Refresh token is required', 400));
+
+  const storedToken = await RefreshToken.findOne({ token: refreshToken });
+  if (!storedToken) return next(new AppError('Invalid or expired refresh token', 401));
+
+  // Check expiration
+  if (storedToken.expiresAt < new Date()) {
+    await RefreshToken.deleteOne({ _id: storedToken._id });
+    return next(new AppError('Refresh token has expired', 401));
+  }
+
+  const user = await User.findById(storedToken.user);
+  if (!user) return next(new AppError('User not found', 404));
+
+  // Delete old refresh token (rotation)
+  await RefreshToken.deleteOne({ _id: storedToken._id });
+
+  // Issue new pair
+  const tokens = await generateTokenPair(user);
+
+  res.json(tokens);
+});
+
+//-----------------------------------------------------Logout---------------------------------------------------------------------------------------------------
+
+exports.logoutUser = catchAsync(async (req, res, next) => {
+  const { refreshToken } = req.body;
+
+  // Blacklist the current access token so it can't be reused
+  if (req.token) {
+    try {
+      const decoded = jwt.decode(req.token);
+      if (decoded && decoded.exp) {
+        await BlacklistedToken.create({
+          token: req.token,
+          expiresAt: new Date(decoded.exp * 1000),
+        });
       }
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+    } catch (_) {
+      // If blacklisting fails, still proceed with logout
+    }
   }
-};
 
-//-----------------------------------------------------Login (admin, doctor, patient)---------------------------------------------------------------------------------------------------
-
-exports.loginUser = async (req, res) => {
-  const { email : em, password } = req.body;
-
-  try {
-    const email = formatEmail(em);
-    const user = await User.findOne({ email });
-    if (!user) return res.status(400).json({ message: "Invalid email or password" });
-
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return res.status(400).json({ message: "Invalid email or password" });
-
-    const token = jwt.sign({ id: user._id, role: user.role }, process.env.JWT_SECRET);
-
-    res.json({
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role
-      }
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+  // Delete the refresh token from DB
+  if (refreshToken) {
+    await RefreshToken.deleteOne({ token: refreshToken });
   }
-};
-//----------------------------------to Get All Specializations--------------------
-exports.getAllSpecializations = async (req, res) => {
-  try {
-    // const users = await User.find({ role: "doctor" });
-    // const specSet = new Set();
-    // users.forEach((user) => {
-    //   if (user.specializations) {
-    //     user.specializations.forEach((s) => specSet.add(s));
-    //   }
-    // });
-    // res.json([...specSet]);
-    res.json(
-      [
-        "Cardiologist", // Heart specialist
-        "Dermatologist", // Skin specialist
-        "Neurologist", // Brain and nervous system
-        "Orthopedic Surgeon", // Bones and joints
-        "Pediatrician", // Children’s health
-        "Psychiatrist", // Mental health
-        "Ophthalmologist", // Eyes
-        "Gynecologist", // Female reproductive health
-        "Oncologist", // Cancer specialist
-        "Endocrinologist", // Hormones and glands
-        "Gastroenterologist", // Digestive system
-        "Nephrologist", // Kidneys
-        "Pulmonologist", // Lungs and respiratory system
-        "Rheumatologist", // Joints, arthritis, autoimmune diseases
-        "Urologist", // Urinary tract and male reproductive system
-        "Hematologist", // Blood disorders
-        "Anesthesiologist", // Pain relief and anesthesia
-        "ENT Specialist", // Ear, Nose, and Throat
-        "General Practitioner", // Overall health and common illnesses
-        "Pathologist", // Diagnoses using lab tests
-        "Radiologist", // Imaging like X-rays, MRIs, etc.
-        "Allergist", // Allergy and immune system
-        "Plastic Surgeon", // Cosmetic and reconstructive surgery
-        "Infectious Disease Specialist", // Diseases caused by pathogens
-        "Geriatrician", // Health care of elderly people
-      ]
-    );
-  } catch (err) {
-    res.status(500).json({ message: "Error fetching specializations" });
-  }
-};
+
+  res.json({ message: 'Logged out successfully' });
+});
+
+//----------------------------------Get All Specializations--------------------
+exports.getAllSpecializations = catchAsync(async (req, res, next) => {
+  res.json([
+    "Cardiologist",
+    "Dermatologist",
+    "Neurologist",
+    "Orthopedic Surgeon",
+    "Pediatrician",
+    "Psychiatrist",
+    "Ophthalmologist",
+    "Gynecologist",
+    "Oncologist",
+    "Endocrinologist",
+    "Gastroenterologist",
+    "Nephrologist",
+    "Pulmonologist",
+    "Rheumatologist",
+    "Urologist",
+    "Hematologist",
+    "Anesthesiologist",
+    "ENT Specialist",
+    "General Practitioner",
+    "Pathologist",
+    "Radiologist",
+    "Allergist",
+    "Plastic Surgeon",
+    "Infectious Disease Specialist",
+    "Geriatrician",
+  ]);
+});
+
 //----------------------------------Get Doctors by Specialization--------
-exports.getDoctorsBySpecialization = async (req, res) => {
+exports.getDoctorsBySpecialization = catchAsync(async (req, res, next) => {
   const { specialization } = req.query;
-  try {
-    const doctors = await User.find({
-      role: "doctor",
-      specializations: specialization,
-    });
-    res.json(doctors);
-  } catch (err) {
-    res.status(500).json({ message: "Error fetching doctors" });
-  }
-};
+  const doctors = await User.find({
+    role: "doctor",
+    specializations: specialization,
+  });
+  res.json(doctors);
+});

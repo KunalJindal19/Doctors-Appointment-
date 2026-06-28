@@ -3,17 +3,50 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const bcrypt = require('bcryptjs');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const rateLimit = require('express-rate-limit');
+
 const User = require('./models/User');
 const protect = require('./middleware/authMiddleware');
-const cron = require('node-cron');
+const errorHandler = require('./middleware/errorHandler');
+const startScheduledTasks = require('./jobs/scheduledTasks');
 
 dotenv.config();
 
 const app = express();
-app.use(cors());
+
+// ─── Security Headers ──────────────────────────────────────────────────────
+app.use(helmet());
+
+// ─── CORS Configuration ────────────────────────────────────────────────────
+app.use(cors({
+  origin: process.env.ALLOWED_ORIGINS?.split(',') || 'http://localhost:5173',
+  credentials: true,
+}));
+
+// ─── Body Parser ────────────────────────────────────────────────────────────
 app.use(express.json());
 
-console.log('Mongo URI:', process.env.MONGO_URI);
+// ─── HTTP Request Logging ───────────────────────────────────────────────────
+app.use(morgan('dev'));
+
+// ─── Rate Limiting ──────────────────────────────────────────────────────────
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10,
+  message: { error: 'Too many requests, please try again after 15 minutes' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { error: 'Too many refresh requests, please try again later' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 //------------------------------------------------------------------
 //  Auto-create Admin and Pharmacy on Server Startup
@@ -35,7 +68,7 @@ async function connectDB() {
         role: 'admin'
       });
       await newAdmin.save();
-      console.log(' Admin user created');
+      console.log('Admin user created');
     }
 
     //  Ensure pharmacy exists
@@ -49,23 +82,34 @@ async function connectDB() {
         role: 'pharmacy'
       });
       await newPharmacy.save();
-      console.log(' Pharmacy user created');
+      console.log('Pharmacy user created');
     }
 
-    console.log(' MongoDB connected');
+    console.log('MongoDB connected');
+
+    // Start scheduled cron jobs after DB is ready
+    startScheduledTasks();
   } catch (err) {
-    console.error(' MongoDB connection error:', err);
+    console.error('MongoDB connection error:', err);
   }
 }
 
-connectDB();
+// Only connect to real DB when not in test mode (tests use MongoMemoryServer)
+if (process.env.NODE_ENV !== 'test') {
+  connectDB();
+}
 
 //------------------------------------------------------------------
 //  Routes Setup
 //------------------------------------------------------------------
 const authRoutes = require('./routes/authRoutes');
+// Apply rate limiting to auth endpoints (skip in test environment)
+if (process.env.NODE_ENV !== 'test') {
+  app.use('/api/auth/login', authLimiter);
+  app.use('/api/auth/register', authLimiter);
+  app.use('/api/auth/refresh', refreshLimiter);
+}
 app.use('/api/auth', authRoutes);
-app.use('/auth', authRoutes); // optional duplicate path
 
 const appointmentRoutes = require('./routes/appointmentRoutes');
 app.use('/api/appointments', appointmentRoutes);
@@ -79,21 +123,29 @@ app.use('/api/admin', adminRoutes);
 const prescriptionRoutes = require('./routes/prescriptionRoutes');
 app.use('/api/prescription', prescriptionRoutes);
 
-//  Public route to get all doctor details (excluding password)
-app.use('/api/doctors', async (req, res) => {
-  try {
-    const doctors = await User.find({ role: 'doctor' }, '-password');
-    res.json(doctors);
-  } catch (error) {
-    res.status(500).json(error.message);
-  }
-});
+const analyticsRoutes = require('./routes/analyticsRoutes');
+app.use('/api/admin/analytics', analyticsRoutes);
 
-const doctorRoutes = require('./routes/doctorRoutes');
-app.use('/api/doctors', doctorRoutes);
+// Public route to get all doctor details (excluding password)
+const catchAsync = require('./utils/catchAsync');
+app.get('/api/doctors', catchAsync(async (req, res) => {
+  const doctors = await User.find({ role: 'doctor' }, '-password');
+  res.json(doctors);
+}));
+
+//------------------------------------------------------------------
+//  Global Error Handler (must be last middleware)
+//------------------------------------------------------------------
+app.use(errorHandler);
 
 //------------------------------------------------------------------
 //  Start Server
 //------------------------------------------------------------------
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(` Server running on port ${PORT}`));
+
+// Only start listening if not in test environment (avoids port conflicts)
+if (process.env.NODE_ENV !== 'test') {
+  app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+}
+
+module.exports = app;
